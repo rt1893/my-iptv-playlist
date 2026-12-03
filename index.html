@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A simple browser player for M3U and HLS playlists.">
+  <title>M3U Live Player</title>
+  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.7.4/dist/hls.min.js"></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: system-ui, sans-serif;
+      background: #101318;
+      color: #eef1f5;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      display: flex;
+      height: 100vh;
+      height: 100dvh;
+      flex-direction: column;
+      overflow: hidden;
+      margin: 0;
+    }
+
+    header {
+      display: flex;
+      flex: 0 0 auto;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 1rem 1.5rem;
+      border-bottom: 1px solid #2a303a;
+    }
+
+    h1 { margin: 0; font-size: 1.25rem; }
+
+    .tools, .filters {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: .75rem;
+    }
+
+    button, select, input[type="search"], .file-label {
+      border: 1px solid #39414e;
+      border-radius: .5rem;
+      background: #1b2029;
+      color: inherit;
+      padding: .65rem .8rem;
+      font: inherit;
+    }
+
+    button, .file-label { cursor: pointer; }
+    button:hover, .file-label:hover { background: #272f3a; }
+    input[type="file"] { display: none; }
+
+    main {
+      display: grid;
+      flex: 1 1 auto;
+      grid-template-columns: minmax(0, 1fr) minmax(18rem, 24rem);
+      grid-template-rows: minmax(0, 1fr);
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .watch {
+      min-width: 0;
+      min-height: 0;
+      overflow: auto;
+      padding: 1rem;
+    }
+
+    video {
+      display: block;
+      width: 100%;
+      max-height: calc(100vh - 10rem);
+      aspect-ratio: 16 / 9;
+      background: #000;
+      border-radius: .75rem;
+    }
+
+    #now-playing { margin: .8rem 0 .25rem; font-size: 1.1rem; }
+    #status { min-height: 1.5rem; color: #aeb8c7; }
+    #status.error { color: #ff9a9a; }
+
+    aside {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      overflow: hidden;
+      border-left: 1px solid #2a303a;
+    }
+
+    .filters { padding: .8rem; }
+    .filters input[type="search"] { min-width: 10rem; flex: 1; }
+
+    #channel-count {
+      padding: 0 .9rem .5rem;
+      color: #aeb8c7;
+      font-size: .85rem;
+    }
+
+    #channels {
+      overflow: auto;
+      flex: 1;
+      min-height: 0;
+      padding: 0 .5rem .75rem;
+      overscroll-behavior: contain;
+    }
+
+    .channel {
+      display: flex;
+      align-items: center;
+      width: 100%;
+      gap: .7rem;
+      margin: .2rem 0;
+      padding: .55rem;
+      border: 0;
+      text-align: left;
+    }
+
+    .channel.selected { background: #28415c; }
+    .channel img { width: 2.5rem; height: 2.5rem; object-fit: contain; }
+    .channel span { min-width: 0; }
+    .channel strong, .channel small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .channel small { margin-top: .15rem; color: #aeb8c7; }
+
+    @media (max-width: 760px) {
+      header { align-items: flex-start; flex-direction: column; }
+      main {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+      }
+      aside { border-top: 1px solid #2a303a; border-left: 0; }
+      video { max-height: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>M3U Live Player</h1>
+    <div class="tools">
+      <label class="file-label" for="playlist-file">Open playlist</label>
+      <input id="playlist-file" type="file" accept=".m3u,.m3u8,audio/x-mpegurl,application/vnd.apple.mpegurl">
+      <button id="reload" type="button">Reload all.m3u</button>
+    </div>
+  </header>
+  <main>
+    <section class="watch" aria-label="Video player">
+      <video id="video" controls playsinline></video>
+      <h2 id="now-playing">Choose a channel</h2>
+      <button id="transcode" type="button" disabled>Try direct playback</button>
+      <div id="status" role="status" aria-live="polite">Loading playlist…</div>
+    </section>
+    <aside aria-label="Channel list">
+      <div class="filters">
+        <input id="search" type="search" placeholder="Search channels" aria-label="Search channels">
+        <select id="group" aria-label="Filter by category">
+          <option value="">All categories</option>
+        </select>
+      </div>
+      <div id="channel-count"></div>
+      <div id="channels"></div>
+    </aside>
+  </main>
+  <script>
+    let video = document.querySelector("#video");
+    const channelList = document.querySelector("#channels");
+    const groupFilter = document.querySelector("#group");
+    const searchInput = document.querySelector("#search");
+    const status = document.querySelector("#status");
+    const nowPlaying = document.querySelector("#now-playing");
+    let channels = [];
+    let activeChannel = null;
+    let hls = null;
+    let activeTranscodeId = null;
+    let playbackSequence = 0;
+
+    function parsePlaylist(text) {
+      const parsed = [];
+      let pending = null;
+
+      for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (line.startsWith("#EXTINF:")) {
+          let comma = -1;
+          let inQuotes = false;
+          for (let index = 0; index < line.length; index++) {
+            if (line[index] === '"' && line[index - 1] !== "\\") inQuotes = !inQuotes;
+            if (line[index] === "," && !inQuotes) {
+              comma = index;
+              break;
+            }
+          }
+          const metadata = comma < 0 ? line : line.slice(0, comma);
+          pending = {
+            name: comma < 0 ? "Untitled channel" : line.slice(comma + 1).trim(),
+            group: metadata.match(/group-title="([^"]*)"/)?.[1] || "Other",
+            logo: metadata.match(/tvg-logo="([^"]*)"/)?.[1] || "",
+            userAgent: metadata.match(/http-user-agent="([^"]*)"/)?.[1] || "",
+            referrer: metadata.match(/http-referrer="([^"]*)"/)?.[1] || "",
+            url: ""
+          };
+        } else if (pending && line.startsWith("#EXTVLCOPT:http-user-agent=")) {
+          pending.userAgent = line.slice("#EXTVLCOPT:http-user-agent=".length);
+        } else if (pending && line.startsWith("#EXTVLCOPT:http-referrer=")) {
+          pending.referrer = line.slice("#EXTVLCOPT:http-referrer=".length);
+        } else if (pending && line && !line.startsWith("#")) {
+          pending.url = line;
+          parsed.push(pending);
+          pending = null;
+        }
+      }
+
+      return parsed;
+    }
+
+    function proxiedUrl(channel) {
+      const params = new URLSearchParams({ url: channel.url });
+      if (channel.userAgent) params.set("ua", channel.userAgent);
+      if (channel.referrer) params.set("ref", channel.referrer);
+      return `/proxy?${params}`;
+    }
+
+    function setStatus(message, isError = false) {
+      status.textContent = message;
+      status.classList.toggle("error", isError);
+    }
+
+    function resetVideo() {
+      const replacement = document.createElement("video");
+      replacement.id = "video";
+      replacement.controls = true;
+      replacement.playsInline = true;
+      video.replaceWith(replacement);
+      video = replacement;
+    }
+
+    function showDecodeError() {
+      if (video.error?.code === 3 || video.error?.code === 4) {
+        setStatus("This browser cannot decode this stream. Try Transcode for browser (requires FFmpeg and uses extra CPU).", true);
+        return true;
+      }
+      return false;
+    }
+
+    async function stopTranscodeSession() {
+      if (!activeTranscodeId) return;
+      const sessionId = activeTranscodeId;
+      activeTranscodeId = null;
+      const response = await fetch(`/transcode/${sessionId}`, { method: "DELETE" });
+      if (!response.ok) throw new Error(`Could not stop the previous transcode (HTTP ${response.status}).`);
+    }
+
+    async function createTranscode(channel) {
+      const response = await fetch("/transcode", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url: channel.url,
+          userAgent: channel.userAgent,
+          referrer: channel.referrer
+        })
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || `Transcoding failed (HTTP ${response.status}).`);
+      activeTranscodeId = result.id;
+      return result.playlistUrl;
+    }
+
+    function renderGroups() {
+      const selected = groupFilter.value;
+      const groups = [...new Set(channels.map(channel => channel.group))].sort((a, b) => a.localeCompare(b));
+      groupFilter.replaceChildren(new Option("All categories", ""));
+      for (const group of groups) groupFilter.add(new Option(group, group));
+      groupFilter.value = groups.includes(selected) ? selected : "";
+    }
+
+    function renderChannels() {
+      const query = searchInput.value.trim().toLocaleLowerCase();
+      const group = groupFilter.value;
+      const matching = channels.filter(channel =>
+        (!group || channel.group === group) &&
+        (!query || `${channel.name} ${channel.group}`.toLocaleLowerCase().includes(query))
+      );
+
+      channelList.replaceChildren();
+      document.querySelector("#channel-count").textContent =
+        `${matching.length} of ${channels.length} channels`;
+
+      for (const channel of matching) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = `channel${activeChannel === channel ? " selected" : ""}`;
+        button.addEventListener("click", () => playChannel(channel));
+
+        if (channel.logo) {
+          const image = document.createElement("img");
+          image.src = channel.logo;
+          image.alt = "";
+          image.loading = "lazy";
+          image.onerror = () => image.remove();
+          button.append(image);
+        }
+
+        const label = document.createElement("span");
+        const name = document.createElement("strong");
+        name.textContent = channel.name;
+        const category = document.createElement("small");
+        category.textContent = channel.group;
+        label.append(name, category);
+        button.append(label);
+        channelList.append(button);
+      }
+    }
+
+    async function playChannel(channel, transcode = true) {
+      const sequence = ++playbackSequence;
+      const transcodeButton = document.querySelector("#transcode");
+      activeChannel = channel;
+      nowPlaying.textContent = channel.name;
+      transcodeButton.disabled = transcode;
+      setStatus(transcode ? "Starting browser-compatible transcoding…" : "Connecting directly…");
+      renderChannels();
+
+      try {
+        await stopTranscodeSession();
+      } catch (error) {
+        setStatus(error.message, true);
+        return;
+      }
+      if (sequence !== playbackSequence) return;
+
+      if (hls) {
+        hls.destroy();
+        hls = null;
+      }
+      video.pause();
+      resetVideo();
+      video.addEventListener("error", showDecodeError, { once: true });
+
+      let sourceUrl = proxiedUrl(channel);
+      if (transcode) {
+        try {
+          sourceUrl = await createTranscode(channel);
+        } catch (error) {
+          if (sequence === playbackSequence) {
+            setStatus(error.message, true);
+            transcodeButton.disabled = false;
+          }
+          return;
+        }
+        if (sequence !== playbackSequence) {
+          await stopTranscodeSession();
+          return;
+        }
+        transcodeButton.disabled = false;
+      }
+
+      if (window.Hls && Hls.isSupported()) {
+        const player = new Hls();
+        hls = player;
+        player.on(Hls.Events.ERROR, (_event, data) => {
+          if (hls !== player) return;
+          if (data.fatal) {
+            const reason = data.err?.message || data.reason;
+            if (showDecodeError()) return;
+            if (video.currentTime > 0 && !video.paused) {
+              setStatus(`Playing with a stream warning: ${data.details || data.type}. ${reason || ""}`);
+            } else {
+              setStatus(`Playback failed: ${data.details || data.type}. ${reason || "The stream may be offline or use a format this browser cannot decode."}`, true);
+              player.stopLoad();
+            }
+          }
+        });
+        player.on(Hls.Events.MANIFEST_PARSED, () => {
+          setStatus("Stream loaded.");
+          video.play().catch(error => setStatus(`Press Play to start: ${error.message}`));
+        });
+        player.loadSource(sourceUrl);
+        player.attachMedia(video);
+      } else {
+        video.src = sourceUrl;
+        video.addEventListener("loadedmetadata", () => setStatus("Stream loaded."), { once: true });
+        video.play().catch(error => setStatus(`Press Play to start: ${error.message}`));
+      }
+    }
+
+    function loadPlaylist(text, source) {
+      channels = parsePlaylist(text);
+      activeChannel = null;
+      renderGroups();
+      renderChannels();
+      nowPlaying.textContent = "Choose a channel";
+      if (!channels.length) {
+        setStatus(`No channels found in ${source}.`, true);
+      } else {
+        setStatus(`Loaded ${channels.length} channels from ${source}.`);
+      }
+    }
+
+    async function loadDefaultPlaylist() {
+      setStatus("Loading all.m3u…");
+      try {
+        const response = await fetch("./all.m3u", { cache: "no-store" });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        loadPlaylist(await response.text(), "all.m3u");
+      } catch (error) {
+        setStatus(`Could not load all.m3u (${error.message}). Open a playlist file or serve this folder over HTTP.`, true);
+      }
+    }
+
+    document.querySelector("#playlist-file").addEventListener("change", async event => {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      loadPlaylist(await file.text(), file.name);
+      event.target.value = "";
+    });
+    document.querySelector("#transcode").addEventListener("click", () => {
+      if (activeChannel) playChannel(activeChannel, false);
+    });
+    window.addEventListener("pagehide", () => {
+      if (!activeTranscodeId) return;
+      const sessionId = activeTranscodeId;
+      activeTranscodeId = null;
+      fetch(`/transcode/${sessionId}`, { method: "DELETE", keepalive: true }).catch(error => {
+        console.error("Could not stop the transcoding session during page navigation.", error);
+      });
+    });
+    document.querySelector("#reload").addEventListener("click", loadDefaultPlaylist);
+    searchInput.addEventListener("input", renderChannels);
+    groupFilter.addEventListener("change", renderChannels);
+    loadDefaultPlaylist();
+  </script>
+</body>
+</html>
